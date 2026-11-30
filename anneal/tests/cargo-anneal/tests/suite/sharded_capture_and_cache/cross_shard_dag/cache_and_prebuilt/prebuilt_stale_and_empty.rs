@@ -84,3 +84,181 @@ pub(super) fn check_stale_and_empty_prebuilt(
         "an empty bundle must defer to the shared cache on repeat runs"
     );
 }
+fn setup_mini_pkg(w: &Path) -> (PathBuf, PathBuf) {
+    let (cr, pd) = (w.join("crate"), w.join("proof"));
+    fs::create_dir_all(cr.join("src")).and_then(|()| fs::create_dir_all(&pd)).unwrap();
+    fs::write(
+        cr.join("Cargo.toml"),
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(cr.join("src/lib.rs"), "pub fn f() -> u64 { 0 }\n").unwrap();
+    let sp = "@[expose] public section\nnamespace Spec\nopen Trusted.MirAst Trusted.MirSemantics\ndef specs : Specs where\n  safety := fun _ _ => True\n  property := fun _ => True\nend Spec\nend";
+    let pr = "namespace Proof\nopen Trusted.MirAst Trusted.MirSemantics Anneal.MirWp\nprivate theorem wf (h : execProg (entryProgForBody Captured.program 0) 2 { args := [] } (fun _ => True)) : WellFormed (entryProgForBody Captured.program 0) { args := [] } := (wellFormed_and_spec_of_wp _ _ 2 _ (wpProg_of_execProg h)).1.1\npublic theorem verify : Expected.claim := by\n  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, True.intro⟩\n  intro id body found\n  match id with\n  | 0 => have h := Option.some.inj found; subst body; refine ⟨found, rfl, fun a v _ => ?_⟩; cases a with | nil => exact wf trivial | cons _ _ => cases v\n  | _ + 1 => cases found\nend Proof";
+    fs::write(pd.join("Spec.lean"), lean_module_source("public import Trusted.MirSemantics", sp))
+        .unwrap();
+    fs::write(
+        pd.join("Proof.lean"),
+        lean_module_source("public import Expected\nimport Anneal.MirWp", pr),
+    )
+    .unwrap();
+    (cr.join("Cargo.toml"), pd)
+}
+
+fn pbi(
+    st: &anneal_testkit::StagedWorkspace,
+    m: &Path,
+    pd: &Path,
+    c: &Path,
+    pb: Option<&Path>,
+) -> Invocation {
+    let a = [
+        OsStr::new("--manifest-path"),
+        m.as_os_str(),
+        OsStr::new("--proof-dir"),
+        pd.as_os_str(),
+        OsStr::new("--olean-cache-dir"),
+        c.as_os_str(),
+    ];
+    let mut inv = verify_invocation(&a);
+    if let Some(d) = pb {
+        inv = inv.arg("--prebuilt-dir").arg(d);
+    }
+    with_host_cargo_env(st, inv)
+}
+
+#[test]
+fn rejects_invalid_prebuilt_dir_roots_and_manifest_headers() {
+    let st = new_workspace("anneal-pb-root-").stage().unwrap();
+    let (m, pd) = setup_mini_pkg(st.work_dir());
+    let (r, cache) = (st.root_dir(), st.root_dir().join("cache"));
+    let run_pb = |pb: &Path, ph: &str, msg: &str| {
+        let out = run_verify_inv(&st, &pbi(&st, &m, &pd, &cache, Some(pb)));
+        expect_failed(&out, 2, "tool_failed", Some(ph), msg);
+    };
+    let mk = |d: PathBuf, body: Option<&[u8]>| -> PathBuf {
+        fs::create_dir_all(&d).unwrap();
+        if let Some(b) = body {
+            fs::write(d.join("manifest.json"), b).unwrap();
+        }
+        d
+    };
+    let empty_m: &[u8] = br#"{"schema_version":2,"entries":[]}"#;
+    run_pb(&r.join("missing"), "olean-cache", "does not exist");
+    fs::write(r.join("f"), b"x").unwrap();
+    run_pb(&r.join("f"), "olean-cache", "not a directory");
+    let real = mk(r.join("real"), Some(empty_m));
+    std::os::unix::fs::symlink(&real, r.join("sym")).unwrap();
+    run_pb(&r.join("sym"), "olean-cache", "must not be a symlink");
+    run_pb(
+        &mk(st.work_dir().join("crate/pb"), Some(empty_m)),
+        "olean-cache",
+        "outside any checkout",
+    );
+    run_pb(&mk(r.join("empty"), None), "olean-cache", "does not exist");
+    let sm = mk(r.join("sm"), None);
+    std::os::unix::fs::symlink(real.join("manifest.json"), sm.join("manifest.json")).unwrap();
+    run_pb(&sm, "olean-cache", "not a regular file");
+    let bad = mk(r.join("bad"), None);
+    for (body, msg) in [
+        (&b"{bad"[..], "invalid prebuilt olean manifest"),
+        (br#"{"schema_version":1,"entries":[]}"#, "schema_version 1"),
+        (br#"{"schema_version":2,"entries":[123]}"#, "invalid prebuilt olean manifest"),
+    ] {
+        fs::write(bad.join("manifest.json"), body).unwrap();
+        run_pb(&bad, "audit", msg);
+    }
+}
+
+struct PbCtx(anneal_testkit::StagedWorkspace, PathBuf, PathBuf, PathBuf, PathBuf);
+
+impl PbCtx {
+    fn warm(prefix: &str) -> (Self, Value) {
+        let st = new_workspace(prefix).stage().unwrap();
+        let (m, pd) = setup_mini_pkg(st.work_dir());
+        let (warm, pb) = (st.root_dir().join("warm"), st.root_dir().join("pb"));
+        let out = run_verify_inv(&st, &pbi(&st, &m, &pd, &warm, None));
+        expect_verified(&out, "crate_verified", true);
+        fs::create_dir_all(&pb).unwrap();
+        let e = fs::read_dir(warm.join("v2"))
+            .unwrap()
+            .flatten()
+            .find_map(|d| {
+                let raw = fs::read(d.path().join("metadata.json")).ok()?;
+                let meta: Value = serde_json::from_slice(&raw).ok()?;
+                (meta["input"]["kind"] == "inspector").then(|| {
+                    for pt in meta["parts"].as_array().unwrap() {
+                        let rel = pt["path"].as_str().unwrap();
+                        fs::copy(d.path().join(rel), pb.join(rel)).unwrap();
+                    }
+                    let mut e = meta["input"].as_object().unwrap().clone();
+                    e.insert("parts".into(), meta["parts"].clone());
+                    Value::Object(e)
+                })
+            })
+            .unwrap();
+        (Self(st, m, pd, warm, pb), e)
+    }
+
+    fn chk(&self, entry: &Value, msg: &str) {
+        let body = serde_json::to_vec(&json!({"schema_version": 2, "entries": [entry]})).unwrap();
+        fs::write(self.4.join("manifest.json"), body).unwrap();
+        let out = run_verify_inv(&self.0, &pbi(&self.0, &self.1, &self.2, &self.3, Some(&self.4)));
+        expect_failed(&out, 2, "tool_failed", Some("audit"), msg);
+    }
+}
+
+#[test]
+fn rejects_tampered_prebuilt_entry_inputs() {
+    let (ctx, orig) = PbCtx::warm("anneal-pb-in-");
+    let zeros = "0".repeat(64);
+    for field in ["lean_sha256", "sysroot_manifest_sha256", "source_sha256"] {
+        let mut e = orig.clone();
+        e[field] = json!(zeros);
+        ctx.chk(&e, "different inputs");
+    }
+    let mut e = orig.clone();
+    e["is_module"] = json!(!orig["is_module"].as_bool().unwrap());
+    ctx.chk(&e, "different inputs");
+    let mut e = orig.clone();
+    e["flags"].as_array_mut().unwrap().push(json!("--extra"));
+    ctx.chk(&e, "different inputs");
+    let mut e = orig.clone();
+    e["imports"].as_array_mut().unwrap().push(json!({"module":"X","is_exported":true,"import_all":false,"is_meta":false,"part_sha256s":[],"transitive_sha256":zeros}));
+    ctx.chk(&e, "different inputs");
+}
+
+#[test]
+fn rejects_tampered_prebuilt_part_artifacts() {
+    let (ctx, orig) = PbCtx::warm("anneal-pb-part-");
+    let rel = orig["parts"][0]["path"].as_str().unwrap();
+    let mut e = orig.clone();
+    e["parts"] = json!([]);
+    ctx.chk(&e, "missing primary olean part");
+    let mut e = orig.clone();
+    let p0 = orig["parts"][0]["sha256"].clone();
+    e["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"suffix": "olean.bad", "path": rel, "sha256": p0}));
+    ctx.chk(&e, "unsupported cached olean suffix");
+    for (k, v, msg) in [
+        ("sha256", "badhex", "invalid cached SHA-256"),
+        ("path", "../escape.olean", "invalid relative cache part path"),
+        ("path", "/abs/x.olean", "invalid relative cache part path"),
+    ] {
+        let mut e = orig.clone();
+        e["parts"][0][k] = json!(v);
+        ctx.chk(&e, msg);
+    }
+    std::os::unix::fs::symlink(ctx.4.join(rel), ctx.4.join("sym.olean")).unwrap();
+    let mut e = orig.clone();
+    e["parts"][0]["path"] = json!("sym.olean");
+    ctx.chk(&e, "refusing symlink");
+    fs::remove_file(ctx.4.join(rel)).unwrap();
+    fs::write(ctx.4.join(rel), b"tampered-bytes").unwrap();
+    ctx.chk(&orig, "SHA-256 mismatch");
+    let mut e = orig.clone();
+    e["parts"][0]["sha256"] = json!(anneal_testkit::sha256_hex(b"tampered-bytes"));
+    ctx.chk(&e, "expected v2 magic");
+}
